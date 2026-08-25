@@ -46,17 +46,27 @@ function cmdVersion(cmd) {
   })
 }
 
+const MIN_NODE_MAJOR = 18
+
 ipcMain.handle('check-env', async () => {
-  const node = await cmdVersion('node')
+  const nodeRaw = await cmdVersion('node')
   const claude = await cmdVersion('claude')
-  // auth: Claude Code stores credentials under ~/.claude
+  const major = nodeRaw ? parseInt(String(nodeRaw).replace(/^v/, ''), 10) : 0
+  const nodeOk = !!nodeRaw && major >= MIN_NODE_MAJOR
+  const node = nodeRaw && !nodeOk ? `${nodeRaw} — trop ancien, Node ${MIN_NODE_MAJOR}+ requis` : nodeRaw
+
+  // Claude Code stocke ses identifiants à plusieurs endroits selon l'OS et la version.
   let authed = false
   try {
-    const base = path.join(os.homedir(), '.claude')
-    authed = fs.existsSync(path.join(base, '.credentials.json')) ||
-             fs.existsSync(path.join(base, 'config.json'))
+    const home = os.homedir()
+    const base = path.join(home, '.claude')
+    authed =
+      !!process.env.ANTHROPIC_API_KEY ||
+      fs.existsSync(path.join(base, '.credentials.json')) ||
+      fs.existsSync(path.join(home, '.claude.json')) ||
+      fs.existsSync(path.join(base, 'config.json'))
   } catch {}
-  return { node, claude, authed }
+  return { node: nodeOk ? node : null, nodeDetail: node, claude, authed }
 })
 
 ipcMain.handle('install-claude', (e) => new Promise((resolve) => {
@@ -185,53 +195,119 @@ ipcMain.handle('save-config', (_e, patch) => {
 
 // ---- chat: streaming query via Claude Agent SDK ----
 const sessions = {} // tabId -> resume session_id
+const STDERR_MAX = 8000
+
+// Le SDK remonte "process exited with code N" sans le stderr du CLI : on traduit les cas connus.
+function diagnose(raw) {
+  const t = raw.toLowerCase()
+  if (t.includes('invalid api key') || t.includes('run /login') || t.includes('unauthorized') ||
+      t.includes('oauth') || t.includes('authentication')) {
+    return 'Ta session Claude a expiré ou n\'est pas active. Ouvre un terminal, lance `claude`, connecte-toi, puis réessaie.'
+  }
+  if (t.includes('no conversation found') || t.includes('session id')) {
+    return 'La conversation précédente est introuvable. Elle vient d\'être réinitialisée — renvoie ton message.'
+  }
+  if (t.includes('enoent') || t.includes('spawn node') || t.includes('executable not found')) {
+    return 'Node.js ou Claude Code est introuvable depuis l\'app. Vérifie l\'écran d\'accueil (Node 18+ requis).'
+  }
+  if (t.includes('skip-permissions') || t.includes('root/sudo')) {
+    return 'Claude Code refuse le mode sans confirmation dans cet environnement (compte administrateur/root). Lance Rec. avec ton compte utilisateur normal.'
+  }
+  if (t.includes('mcp')) {
+    return 'Un serveur MCP a échoué au démarrage. Vérifie ta clé 21st dans Réglages, ou retire-la pour tester.'
+  }
+  if (t.includes('credit balance') || t.includes('usage limit') || t.includes('rate limit')) {
+    return 'Limite d\'usage atteinte sur ton compte Claude.'
+  }
+  return null
+}
+
+function isStaleSession(raw) {
+  const t = raw.toLowerCase()
+  return t.includes('no conversation found') || t.includes('session id') || t.includes('--resume')
+}
 
 ipcMain.handle('send-message', async (e, payload) => {
   const { tabId, projectPath, prompt, agent } = payload
-  let s
-  try { s = await loadSDK() } catch (err) {
-    e.sender.send('stream', { tabId, type: 'error', text: 'SDK introuvable. Vérifie que Claude Code est installé + connecté. ' + err.message })
+
+  if (!projectPath || !fs.existsSync(projectPath)) {
+    e.sender.send('stream', { tabId, type: 'error', text: 'Dossier projet introuvable. Re-sélectionne-le dans la barre latérale.' })
     return
   }
 
-  const sysAppend = agent?.prompt
-    ? `\n\nRÔLE NOVA: ${agent.prompt}`
-    : ''
+  let s
+  try { s = await loadSDK() } catch (err) {
+    e.sender.send('stream', { tabId, type: 'error', text: 'SDK introuvable. Vérifie que Claude Code est installé + connecté.', detail: err.message })
+    return
+  }
 
+  const sysAppend = agent?.prompt ? `\n\nRÔLE NOVA: ${agent.prompt}` : ''
   const mcpServers = buildMcpServers()
-  const options = {
-    cwd: projectPath,
-    permissionMode: 'bypassPermissions',
-    includePartialMessages: true,
-    systemPrompt: { type: 'preset', preset: 'claude_code', append: sysAppend },
-  }
-  if (Object.keys(mcpServers).length) options.mcpServers = mcpServers
-  if (agent?.tools) {
-    options.allowedTools = mcpServers.magic ? [...agent.tools, ...MAGIC_TOOLS] : agent.tools
-  }
-  if (sessions[tabId]) options.resume = sessions[tabId]
 
-  try {
-    const response = s.query({ prompt, options })
-    for await (const msg of response) {
-      if (msg.type === 'stream_event') {
-        const ev = msg.event
-        if (ev?.type === 'content_block_delta' && ev.delta?.text) {
-          e.sender.send('stream', { tabId, type: 'token', text: ev.delta.text })
-        }
-      } else if (msg.type === 'assistant') {
-        for (const block of msg.message?.content || []) {
-          if (block.type === 'tool_use') {
-            e.sender.send('stream', { tabId, type: 'tool', name: block.name, input: block.input })
-          }
-        }
-      } else if (msg.type === 'result') {
-        sessions[tabId] = msg.session_id
-        e.sender.send('stream', { tabId, type: 'done', cost: msg.total_cost_usd, sessionId: msg.session_id })
-      }
+  const buildOptions = (withResume) => {
+    let stderrBuf = ''
+    const options = {
+      cwd: projectPath,
+      permissionMode: 'bypassPermissions',
+      includePartialMessages: true,
+      systemPrompt: { type: 'preset', preset: 'claude_code', append: sysAppend },
+      stderr: (d) => { stderrBuf = (stderrBuf + d).slice(-STDERR_MAX) },
     }
-  } catch (err) {
-    e.sender.send('stream', { tabId, type: 'error', text: err.message })
+    if (Object.keys(mcpServers).length) options.mcpServers = mcpServers
+    if (agent?.tools) {
+      options.allowedTools = mcpServers.magic ? [...agent.tools, ...MAGIC_TOOLS] : agent.tools
+    }
+    if (withResume && sessions[tabId]) options.resume = sessions[tabId]
+    return { options, readStderr: () => stderrBuf }
+  }
+
+  const attempt = async (withResume) => {
+    const { options, readStderr } = buildOptions(withResume)
+    let streamed = false
+    try {
+      const response = s.query({ prompt, options })
+      for await (const msg of response) {
+        if (msg.type === 'stream_event') {
+          const ev = msg.event
+          if (ev?.type === 'content_block_delta' && ev.delta?.text) {
+            streamed = true
+            e.sender.send('stream', { tabId, type: 'token', text: ev.delta.text })
+          }
+        } else if (msg.type === 'assistant') {
+          for (const block of msg.message?.content || []) {
+            if (block.type === 'tool_use') {
+              streamed = true
+              e.sender.send('stream', { tabId, type: 'tool', name: block.name, input: block.input })
+            }
+          }
+        } else if (msg.type === 'result') {
+          sessions[tabId] = msg.session_id
+          e.sender.send('stream', { tabId, type: 'done', cost: msg.total_cost_usd, sessionId: msg.session_id })
+        }
+      }
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, message: err?.message || String(err), stderr: readStderr().trim(), streamed }
+    }
+  }
+
+  let r = await attempt(true)
+
+  // Une session de reprise périmée fait sortir le CLI en code 1 avant tout token : on rejoue une fois à neuf.
+  if (!r.ok && !r.streamed && sessions[tabId] && isStaleSession(r.message + '\n' + r.stderr)) {
+    delete sessions[tabId]
+    r = await attempt(false)
+  }
+
+  if (!r.ok) {
+    const raw = (r.message + '\n' + r.stderr).trim()
+    const hint = diagnose(raw)
+    e.sender.send('stream', {
+      tabId,
+      type: 'error',
+      text: hint || r.message,
+      detail: r.stderr || (hint ? r.message : ''),
+    })
   }
 })
 

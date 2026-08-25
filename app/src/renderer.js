@@ -143,7 +143,10 @@ api.onStream((data) => {
     state.streaming = false; $('btn-send').disabled = false
     scrollBottom()
   } else if (data.type === 'error') {
-    currentAssistantBody.innerHTML = `<span style="color:var(--accent)">⚠ ${escapeHtml(data.text)}</span>`
+    const detail = (data.detail || '').trim()
+    currentAssistantBody.innerHTML =
+      `<span style="color:var(--accent)">⚠ ${escapeHtml(data.text)}</span>` +
+      (detail ? `<details class="err-detail"><summary>Détail technique</summary><pre>${escapeHtml(detail)}</pre></details>` : '')
     rawBuffer = ''
     state.streaming = false; $('btn-send').disabled = false
   }
@@ -219,7 +222,7 @@ function setStep(id, state, val) {
 async function runGate() {
   $('onboarding').style.display = 'flex'
   const env = await api.checkEnv()
-  setStep('node', env.node ? 'ok' : 'fail', env.node || 'introuvable — installe Node.js')
+  setStep('node', env.node ? 'ok' : 'fail', env.nodeDetail || 'introuvable — installe Node.js')
   setStep('claude', env.claude ? 'ok' : 'fail', env.claude || 'pas installé')
   setStep('auth', env.authed ? 'ok' : 'fail', env.authed ? 'connecté' : 'pas connecté')
 
